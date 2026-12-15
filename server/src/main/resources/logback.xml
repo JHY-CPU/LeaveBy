@@ -1,0 +1,18 @@
+<configuration>
+    <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder>
+            <pattern>%d{yyyy-MM-dd'T'HH:mm:ss.SSSXXX} %-5level %logger{24} - %msg%n</pattern>
+        </encoder>
+    </appender>
+
+    <!-- Application logs: one structured line per extract request + startup/model status lines.
+         No request bodies, candidates, tokens or prompts are ever passed to the logger. -->
+    <logger name="aidaily" level="${LOG_LEVEL:-INFO}" additivity="false">
+        <appender-ref ref="STDOUT"/>
+    </logger>
+
+    <!-- Ktor/Netty remain quiet at WARN so they do not emit their own access-style lines. -->
+    <root level="WARN">
+        <appender-ref ref="STDOUT"/>
+    </root>
+</configuration>

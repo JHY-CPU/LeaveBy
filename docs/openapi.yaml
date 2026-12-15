@@ -1,0 +1,922 @@
+openapi: 3.1.0
+info:
+  title: AI 融入日常 · 云端抽取 API
+  version: 1.0.0
+  summary: 将用户主动选择的文字抽取为待办候选（字段 + 原文证据），不替用户做决定。
+  description: |
+    “AI 融入日常”比赛版的云端抽取接口。客户端（安卓）只发送用户在本地 OCR 后**主动选择**的文字片段；
+    本服务不做文件/图片上传，不保存长期任务，不访问设备上的其他数据。
+
+    ## 接口一览
+    - `GET /healthz`：存活探测，永远公开。
+    - `POST /api/v1/session`：签发 900 秒有效的无状态 HMAC 会话令牌（`SESSION_TTL_SECONDS` 可配）。
+    - `POST /api/v1/ai/extract-task`：抽取候选。返回 `candidates` 与逐字段原文证据 `evidence`。
+
+    ## 鉴权（两种模式）
+    - `REQUIRE_AUTH=false`（默认，便于本地演示）：`Authorization` 可省略；若提供了 Bearer 令牌仍会校验，
+      无效或过期令牌返回 `401 UNAUTHORIZED`。
+    - `REQUIRE_AUTH=true`：必须携带 `Authorization: Bearer <token>`；缺失、伪造、过期均返回 `401`。
+    - 令牌格式为自定义的不透明签名串 `v1.<base64url(payload)>.<base64url(HMAC-SHA256)>`，不是 JWT；
+      payload 含 `sub`、`iat`、`exp`、`jti`，签名密钥仅来自服务端 `SESSION_SECRET`。服务端不保存会话表；
+      过期边界是严格的：`now >= exp` 即失效。更换密钥或重启（未配置 `SESSION_SECRET` 时使用进程内随机密钥）
+      会使旧令牌全部失效。
+
+    ## 幂等
+    - 以 `requestId` 为键、以**规范化后的请求内容**（`requestId`、`schemaVersion`、`text`、`timezone`、
+      `capturedAt`、`sourceSentAt`、`sourceLabel`；JSON 键顺序/空白与等价时间写法不影响）为指纹。
+    - 同一 `requestId` + 相同内容：返回首次成功 200 的完整缓存（不重复调用模型、不重复计费、不消耗限流额度）。
+      并发的相同请求会等待同一在途抽取，而不是重复计费。
+    - 同一 `requestId` + 不同内容：`409 REQUEST_ID_CONFLICT`，不会返回候选，也不会覆盖首次结果。
+    - 仅成功（200）结果进入内存缓存，默认 TTL 600 秒（`IDEMPOTENCY_TTL_SECONDS` 可配）。
+      **错误响应不缓存**：失败后可用同一 `requestId` 重试；成功后再改内容则冲突。
+    - 缓存是单进程内存：服务重启即清空；多副本部署需要共享存储（本比赛版不提供）。
+
+    ## 限流
+    - 仅对 `POST /api/v1/ai/extract-task` 生效。按 Bearer 令牌（`token:<sha256(token)>`）或匿名时的远端 IP
+      分桶；默认 20 次/60 秒固定窗口（`RATE_LIMIT_PER_MINUTE`、`RATE_LIMIT_WINDOW_SECONDS` 可配）。
+    - 超过窗口返回 `429 RATE_LIMITED`，带 `Retry-After` 头（秒，至少 1）。仅通过鉴权与请求校验的新抽取消耗额度；
+      幂等重放不消耗额度；被限流的请求不进入幂等缓存，也不调用模型。
+    - 限流计数是单进程内存；部署在反向代理后时按直连远端地址计数（本服务不信任 `X-Forwarded-For`）。
+
+    ## 日期、时间与不确定性（重要）
+    - 所有时间按请求的 IANA `timezone` 解释；**相对日期**（今天/明天/后天/周X/下周一/今晚等）只以
+      `sourceSentAt` 的本地日期为锚点，**绝不**用 `capturedAt` 或服务器时区替代。
+    - 缺少 `sourceSentAt` 时：相对日期不能解析。`deadline`/`windowStart`/`windowEnd` 置 `null`，
+      `deadlineText`/`evidence` 保留原文，`needsConfirmation` 含 `sourceSentAt` 及受影响字段名
+      （通常还有 `deadline`、`window`）。
+    - 输出时间统一为无时区的 ISO local date-time，秒格式 `yyyy-MM-ddTHH:mm:ss`，年份范围 2000..2100。
+    - `deadlinePrecision=DATE`：`deadline` 固定写当天 `23:59:00` 仅作“当天结束”的规范占位；它**不是**精确时刻，
+      客户端不得显示成 23:59 的钟点。`DATE_TIME` 才表示原文给出了明确钟点（如 18:00、下午 3 点）。
+      无法解析的截止时间：`deadline=null`、`deadlinePrecision=NONE`，`deadlineText` 仍保留原文。
+    - 只给钟点/只给“H点”而缺日期依据时：若 `sourceSentAt` 存在则锚定其日期并加入 `needsConfirmation: ["deadline"]`；
+      不存在则 `deadline=null` 并加入 `sourceSentAt`/`deadline` 等待确认。没有 AM/PM 的“H点”按字面 24 小时制解析，
+      同时加入 `needsConfirmation: ["deadline"]` 请用户核对。
+    - `windowStart`/`windowEnd` 必须成对出现（或同时为 null），且 `windowEnd > windowStart`。
+      只有钟点没有日期的窗口优先取同一候选 `deadline` 的日期；没有 deadline 才退到 `sourceSentAt` 日期并加
+      `needsConfirmation: ["window"]`。
+    - `needsConfirmation` 是字段名数组，用于提示用户还需核对/补充的字段；可能包含 `sourceSentAt`、
+      `deadline`、`window` 等。它不等于“错误”，只是一个待确认 UI 提示。
+
+    ## 证据（evidence）与不臆造
+    - `evidence` 是“字段名 → 原文连续摘录”；每个值都必须是 `text` 的逐字子串（只允许去掉首尾空白）。
+      常用键：`title`、`deadline`、`window`、`location`、`materials`、`owner`；取件码另放 `pickupCode`
+      （不要把取件码放进 `title`/`materials`）。`title` 证据必有；有 `deadline`/`deadlineText` 必须有 `deadline`
+      证据；有窗口/地点/材料必须有对应证据；`owner` 非“我”时必须给出 `owner` 证据（原文未出现“我”时不要求
+      `owner` 证据，`owner="我"` 为规则抽取的默认推断）。
+    - `deadlineText` 必须逐字出现在 `text`；`date` 精度不会把日期级事项编成具体钟点。
+    - 地点、材料、时间没有依据时一律 `null`/`[]`，并尽量在 `needsConfirmation` 标记待确认字段。
+    - `owner` 只是**标注**：规则抽取对直接对读者提出的普通要求默认 `"我"`，把“各组长”标注为 `"组长"`；
+      后端不会把非“我”的 owner 改成“我”，也不会替用户勾选候选。由 App 决定收哪一项。
+    - 模型 provider（`openai`）的输出会在返回前做结构、证据落地、年份范围、窗口先后、精度一致性校验；
+      不合格返回 `422 INVALID_MODEL_OUTPUT`，绝不带候选。无 `sourceSentAt` 却解析出相对日期同样会被拒绝。
+
+    ## 请求限制
+    - `Content-Type` 必须是 `application/json`（缺失时按 JSON 处理；其他类型返回 400）。
+    - 请求体上限 64 KB（`MAX_BODY_BYTES` 可配，1024..1048576），超限返回 `413 TEXT_TOO_LONG`。
+    - `text` 按 Unicode 码点计数，1..4000；超限返回 `413 TEXT_TOO_LONG`。`text` 原样使用，不 trim。
+    - 未知 JSON 字段忽略（向后兼容）；`requestId` 不能为空白、不能含控制字符、最长 80 字符。
+    - 仅接受 JSON 文字；不存在 multipart、文件或图片上传入口。
+
+    ## 错误与日志
+    - 所有错误响应统一为 `{"requestId":"...","error":{"code":"...","message":"...","retryable":false}}`，
+      **任何错误都不会包含 `candidates`**。无法从请求体读出 `requestId` 时（如截断 JSON、超大请求体），
+      错误中的 `requestId` 可能为空字符串；能尽力解析时会回显（截断到 80 字符）。
+    - 所有状态码见各 `responses`；主要错误码：
+      `INVALID_JSON`(400)、`INVALID_REQUEST`(400/422)、`TEXT_TOO_LONG`(413)、`UNAUTHORIZED`(401)、
+      `REQUEST_ID_CONFLICT`(409)、`RATE_LIMITED`(429)、`MODEL_TIMEOUT`(504)、`MODEL_UNAVAILABLE`(502)、
+      `INVALID_MODEL_OUTPUT`(422)；协议级兜底 `NOT_FOUND`(404)、`METHOD_NOT_ALLOWED`(405)、
+      `INTERNAL_ERROR`(500)。
+    - `retryable=true` 表示临时性故障（限流、模型超时/不可用、内部错误）；`retryable=false` 时不要原样重复提交。
+      由于错误不写入幂等缓存，即便 `false`，客户端重试同一 `requestId` 也是服务端允许的。
+    - 服务端按请求只记录以下访问日志字段：`requestId`、`durationMs`、`provider`、`status`、`error`。
+      **绝不记录** `text`、候选内容或证据原文、令牌/Authorization、API Key、IP、提示词或上游响应体。
+    - CORS：默认 `Access-Control-Allow-Origin: *`（`allowCredentials=false`，令牌通过 Authorization 头传递而非
+      Cookie），方便本地网页调试；生产请在反向代理层收紧来源并强制 HTTPS。
+    - 额外响应头：`Cache-Control: no-store` 与 `X-Content-Type-Options: nosniff`。
+
+    ## provider 选择
+    `EXTRACTION_PROVIDER=rules|openai|auto`，默认 `auto`：同时配置 `LLM_API_KEY` 与 `LLM_MODEL` 时走
+    OpenAI 兼容模型，否则走内置离线规则抽取。`rules` 不需要任何密钥；`openai` 使用服务端
+    `LLM_BASE_URL`/`LLM_API_KEY`/`LLM_MODEL`，密钥绝不下发客户端，也不写日志。上游超时映射 504、
+    5xx 映射 502、非法/不合格模型输出映射 422。详见 `docs/backend.md`。
+servers:
+  - url: http://localhost:8080
+    description: 本地演示（HTTP；生产必须置于 HTTPS 之后）
+  - url: https://your-domain.example
+    description: 部署示例（请替换为实际域名）
+tags:
+  - name: Health
+    description: 存活探测
+  - name: Session
+    description: 短期会话令牌
+  - name: Extraction
+    description: 待办候选抽取
+paths:
+  /healthz:
+    get:
+      operationId: getHealth
+      tags: [Health]
+      summary: 存活探测
+      description: 永远公开，不受鉴权与限流影响；用于探针与本地冒烟。
+      security: []
+      responses:
+        '200':
+          description: 服务存活
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+              example:
+                status: ok
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/session:
+    post:
+      operationId: createSession
+      tags: [Session]
+      summary: 签发短期会话令牌
+      description: |
+        无状态 HMAC 令牌：`v1.<base64url(payload)>.<base64url(HMAC-SHA256("v1.<payload>"))>`，
+        payload 含 `sub`（clientId）、`iat`、`exp`（epoch 秒）、`jti`。默认 TTL 900 秒。
+        `expiresAt` 是 **`SESSION_TIMEZONE`（默认 Asia/Shanghai）下的本地日期时间**，仅为展示方便；
+        令牌校验只比较 `exp` 与服务器当前时间（`now >= exp` 即过期）。请求体可省略。
+      security: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SessionRequest'
+            examples:
+              android:
+                summary: 安卓客户端
+                value:
+                  clientId: android
+              empty:
+                summary: 省略 clientId（默认 android）
+                value: {}
+      responses:
+        '200':
+          description: 已签发令牌
+          headers:
+            Cache-Control:
+              description: 恒为 `no-store`（令牌不缓存）
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionResponse'
+              examples:
+                issued:
+                  summary: 默认 900 秒 TTL
+                  value:
+                    token: v1.eyJ2IjoxLCJzdWIiOiJhbmRyb2lkIiwiaWF0IjoxNzk2ODYxNDAwLCJleHAiOjE3OTY4NjIzMDAsImp0aSI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMCJ9.PLACEHOLDER_BASE64URL_HMAC_SHA256
+                    expiresAt: '2026-12-10T08:25:00'
+                    expiresIn: 900
+        '400':
+          $ref: '#/components/responses/InvalidJson'
+        '413':
+          $ref: '#/components/responses/SessionBodyTooLarge'
+        '422':
+          $ref: '#/components/responses/InvalidRequestUnprocessable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/ai/extract-task:
+    post:
+      operationId: extractTask
+      tags: [Extraction]
+      summary: 从所选文字抽取待办候选
+      description: |
+        只处理请求体里的 `text`（用户主动选择的文字）。返回一个或多个候选，每个候选含动作标题、对象（owner）、
+        截止时间及精度、办理窗口、地点、材料、逐字段原文证据与待确认字段；`action` 目前固定为 `create`。
+
+        请求处理顺序：读取请求体（Content-Type / 大小 / UTF-8）→ 鉴权 → JSON 语法与字段校验 →
+        幂等查重/回放 → 限流（仅新抽取）→ provider → 输出校验 → 缓存成功结果。因此：未鉴权的请求
+        不会到达模型；无效请求不消耗限流额度。未鉴权时优先返回 401（错误中的 requestId 从原始 body 尽力提取），
+        只有请求体过大/不可读（413/400）会先于鉴权发生。
+
+        **幂等重放**返回首次 200 的同一 JSON（含 candidates），不调用 provider、不消耗限流额度。
+        同一 `requestId` 不同规范化请求内容返回 409；错误响应不缓存。缓存 TTL 默认 10 分钟，单进程内存。
+
+        详细语义（相对日期、DATE 精度、evidence 落地、needsConfirmation、限流、日志隐私）见 API 顶层
+        `info.description` 与 `docs/backend.md`。
+      security:
+        - {}
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExtractRequest'
+            examples:
+              designSample:
+                summary: 设计稿样例（消息日期已知，周五前为 DATE 精度）
+                value:
+                  requestId: demo-001
+                  schemaVersion: 1
+                  text: "器材室通知：明天 18:00 前归还相机。\nB203 窗口 16:00–17:00，记得带电池和借用单。\n另外，请各组长周五前把纸质版交到 B203。"
+                  timezone: Asia/Shanghai
+                  capturedAt: '2026-12-10T08:10'
+                  sourceSentAt: '2026-12-09T20:40'
+                  sourceLabel: 器材室通知群
+              oldScreenshotWithoutSourceDate:
+                summary: 截图裁掉发出日期（不能猜测“明天”）
+                value:
+                  requestId: demo-002
+                  schemaVersion: 1
+                  text: "器材室通知：明天 18:00 前归还相机。\nB203 窗口 16:00–17:00，记得带电池和借用单。"
+                  timezone: Asia/Shanghai
+                  capturedAt: '2026-12-10T08:10'
+                  sourceSentAt: null
+              multiplePeopleAndPickup:
+                summary: 多人多事 + “各组长” + 取件码仅留证据
+                value:
+                  requestId: demo-003
+                  schemaVersion: 1
+                  text: "请各组长周五前把纸质版交到 B203，组员周五前交电子版。\n请张三明天下午 3 点前到 A101 领材料。\n周五前凭取件码 A-12-3456 到菜鸟驿站取件。"
+                  timezone: Asia/Shanghai
+                  capturedAt: '2026-12-10T08:10'
+                  sourceSentAt: '2026-12-09T20:40'
+      responses:
+        '200':
+          description: |
+            抽取成功。`candidates` 可以为空数组（文字中没有可执行事项）。每个候选都带 `evidence`；
+            无依据的字段为 `null` 并在 `needsConfirmation` 提示。所有字符串时间均为请求 `timezone` 下的本地时间。
+          headers:
+            Cache-Control:
+              description: 恒为 `no-store`（用户文字相关结果不缓存）
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExtractResponse'
+              examples:
+                designSampleResolved:
+                  summary: 设计稿样例（sourceSentAt 已知）：2 个候选
+                  value:
+                    requestId: demo-001
+                    schemaVersion: 1
+                    candidates:
+                      - candidateId: item-1
+                        title: 归还相机
+                        owner: 我
+                        deadline: '2026-12-10T18:00:00'
+                        deadlineText: 明天 18:00 前
+                        deadlinePrecision: DATE_TIME
+                        windowStart: '2026-12-10T16:00:00'
+                        windowEnd: '2026-12-10T17:00:00'
+                        location: B203
+                        materials: [电池, 借用单]
+                        evidence:
+                          title: 归还相机
+                          deadline: 明天 18:00 前
+                          window: 16:00–17:00
+                          location: B203
+                          materials: 带电池和借用单
+                        needsConfirmation: []
+                        action: create
+                      - candidateId: item-2
+                        title: 交纸质版
+                        owner: 组长
+                        deadline: '2026-12-11T23:59:00'
+                        deadlineText: 周五前
+                        deadlinePrecision: DATE
+                        windowStart: null
+                        windowEnd: null
+                        location: B203
+                        materials: []
+                        evidence:
+                          title: 把纸质版交到 B203
+                          deadline: 周五前
+                          location: B203
+                          owner: 各组长
+                        needsConfirmation: []
+                        action: create
+                missingSourceSentAt:
+                  summary: 缺少 sourceSentAt：相对日期保持 null，待用户确认
+                  value:
+                    requestId: demo-002
+                    schemaVersion: 1
+                    candidates:
+                      - candidateId: item-1
+                        title: 归还相机
+                        owner: 我
+                        deadline: null
+                        deadlineText: 明天 18:00 前
+                        deadlinePrecision: NONE
+                        windowStart: null
+                        windowEnd: null
+                        location: B203
+                        materials: [电池, 借用单]
+                        evidence:
+                          title: 归还相机
+                          deadline: 明天 18:00 前
+                          window: 16:00–17:00
+                          location: B203
+                          materials: 带电池和借用单
+                        needsConfirmation: [sourceSentAt, deadline, window]
+                        action: create
+                      - candidateId: item-2
+                        title: 交纸质版
+                        owner: 组长
+                        deadline: null
+                        deadlineText: 周五前
+                        deadlinePrecision: NONE
+                        windowStart: null
+                        windowEnd: null
+                        location: B203
+                        materials: []
+                        evidence:
+                          title: 把纸质版交到 B203
+                          deadline: 周五前
+                          location: B203
+                          owner: 各组长
+                        needsConfirmation: [sourceSentAt, deadline]
+                        action: create
+                noTasks:
+                  summary: 纯通知/寒暄，无任务
+                  value:
+                    requestId: demo-empty
+                    schemaVersion: 1
+                    candidates: []
+        '400':
+          description: JSON 语法错误（`INVALID_JSON`），或结构/类型/必填字段错误（`INVALID_REQUEST`）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                invalidJson:
+                  $ref: '#/components/examples/invalidJson'
+                invalidRequestShape:
+                  $ref: '#/components/examples/invalidRequestShape'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/RequestIdConflict'
+        '413':
+          $ref: '#/components/responses/TextTooLong'
+        '422':
+          description: |
+            语义校验失败（`INVALID_REQUEST`，如非法时区/时间格式/schemaVersion≠1/requestId 过长），
+            或模型输出不合格（`INVALID_MODEL_OUTPUT`：非法/截断的模型 JSON、证据无法在原文定位、
+            截止时间超出 2000..2100、windowEnd 不晚于 windowStart、无 sourceSentAt 却解析相对日期等）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                invalidRequestSemantic:
+                  $ref: '#/components/examples/invalidRequestSemantic'
+                invalidModelOutput:
+                  $ref: '#/components/examples/invalidModelOutput'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '502':
+          $ref: '#/components/responses/ModelUnavailable'
+        '504':
+          $ref: '#/components/responses/ModelTimeout'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque HMAC-SHA256 token (v1.<payload>.<signature>)
+      description: |
+        由 `POST /api/v1/session` 签发的短期令牌。`Authorization: Bearer <token>`。
+        无状态校验：HMAC-SHA256 验证签名并检查 `exp > now`。令牌不落库；服务端不存储会话。
+        没有 Cookie、没有刷新令牌；过期后重新调用 `/api/v1/session`。
+  headers:
+    RetryAfter:
+      description: 当前限流窗口剩余秒数（向上取整，至少 1）。客户端应等待该秒数后再试。
+      schema:
+        type: integer
+        minimum: 1
+        example: 60
+    WWWAuthenticate:
+      description: Bearer 质询头（缺失/无效/过期令牌时返回）。
+      schema:
+        type: string
+        example: Bearer realm="aidaily"
+    CacheControl:
+      description: 恒为 `no-store`。
+      schema:
+        type: string
+        const: no-store
+  examples:
+    invalidJson:
+      summary: 截断/非法 JSON，尽量回显 requestId
+      value:
+        requestId: bad-json-1
+        error:
+          code: INVALID_JSON
+          message: 请求体不是合法的 JSON
+          retryable: false
+    invalidRequestShape:
+      summary: 结构/类型错误（缺失必填字段或类型不对）
+      value:
+        requestId: valid-1
+        error:
+          code: INVALID_REQUEST
+          message: schemaVersion 必须是整数 1
+          retryable: false
+    invalidRequestSemantic:
+      summary: 字段值不合法（非法 IANA 时区）
+      value:
+        requestId: valid-1
+        error:
+          code: INVALID_REQUEST
+          message: timezone 必须是有效的 IANA 时区，例如 Asia/Shanghai
+          retryable: false
+    invalidModelOutput:
+      summary: 模型输出不合格（证据无法落地、非法 JSON、日期越界等）
+      value:
+        requestId: demo-model-1
+        error:
+          code: INVALID_MODEL_OUTPUT
+          message: 模型返回内容不符合约定，请重试或手动整理
+          retryable: false
+    unauthorized:
+      summary: 缺失、伪造或已过期令牌
+      value:
+        requestId: demo-001
+        error:
+          code: UNAUTHORIZED
+          message: 会话令牌无效或已过期，请重新调用 POST /api/v1/session 获取
+          retryable: false
+    conflict:
+      summary: 同一 requestId 被用于不同请求内容
+      value:
+        requestId: demo-001
+        error:
+          code: REQUEST_ID_CONFLICT
+          message: requestId 已用于不同的请求内容，请更换 requestId 后重试
+          retryable: false
+    rateLimited:
+      summary: 超过每 token / IP 的窗口额度
+      value:
+        requestId: demo-001
+        error:
+          code: RATE_LIMITED
+          message: 请求过于频繁，请稍后再试
+          retryable: true
+    textTooLong:
+      summary: text 超过 4000 字或请求体超过 64KB
+      value:
+        requestId: demo-001
+        error:
+          code: TEXT_TOO_LONG
+          message: text 超过 4000 字上限
+          retryable: false
+    modelTimeout:
+      summary: 模型请求超时
+      value:
+        requestId: demo-001
+        error:
+          code: MODEL_TIMEOUT
+          message: 模型响应超时，请稍后重试或手动整理
+          retryable: true
+    modelUnavailable:
+      summary: 模型上游 5xx/429/连接失败等
+      value:
+        requestId: demo-001
+        error:
+          code: MODEL_UNAVAILABLE
+          message: 模型服务暂时不可用，请稍后重试或手动整理
+          retryable: true
+    internalError:
+      summary: 未预期错误（不泄露内部细节）
+      value:
+        requestId: demo-001
+        error:
+          code: INTERNAL_ERROR
+          message: 服务内部错误，请稍后重试
+          retryable: true
+    notFound:
+      summary: 路由不存在
+      value:
+        requestId: ''
+        error:
+          code: NOT_FOUND
+          message: 接口不存在
+          retryable: false
+    methodNotAllowed:
+      summary: 方法不支持
+      value:
+        requestId: ''
+        error:
+          code: METHOD_NOT_ALLOWED
+          message: 请求方法不受支持
+          retryable: false
+  responses:
+    InvalidJson:
+      description: 请求体不是合法的 JSON（`INVALID_JSON`，400）。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          examples:
+            invalidJson:
+              $ref: '#/components/examples/invalidJson'
+    InvalidRequestUnprocessable:
+      description: 语义校验失败（`INVALID_REQUEST`，422）。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          examples:
+            invalidRequestSemantic:
+              $ref: '#/components/examples/invalidRequestSemantic'
+    SessionBodyTooLarge:
+      description: 会话请求体过大（> 8 KB，`INVALID_REQUEST`，400）。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            requestId: ''
+            error:
+              code: INVALID_REQUEST
+              message: 会话请求体过大
+              retryable: false
+    Unauthorized:
+      description: |
+        需要有效 Bearer 令牌但缺失/伪造/已过期（`UNAUTHORIZED`，401）。
+        `REQUIRE_AUTH=true` 时缺失令牌也返回此错误；`REQUIRE_AUTH=false` 时仅当提供了无效令牌才返回。
+      headers:
+        WWW-Authenticate:
+          $ref: '#/components/headers/WWWAuthenticate'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          examples:
+            unauthorized:
+              $ref: '#/components/examples/unauthorized'
+    RequestIdConflict:
+      description: 同一 `requestId` 已用于不同的规范化请求内容（`REQUEST_ID_CONFLICT`，409）；不覆盖首次结果、不返回候选。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          examples:
+            conflict:
+              $ref: '#/components/examples/conflict'
+    TextTooLong:
+      description: |
+        `text` 超过 4000 字（Unicode 码点），或请求体超过 64 KB（`MAX_BODY_BYTES`），返回 `413 TEXT_TOO_LONG`。
+        请求体过大时可能无法解析出 `requestId`，此时错误中的 `requestId` 为空串。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          examples:
+            textTooLong:
+              $ref: '#/components/examples/textTooLong'
+    RateLimited:
+      description: 当前 token / IP 超过窗口限额（`RATE_LIMITED`，429）。不会返回候选，也不进入幂等缓存。
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          examples:
+            rateLimited:
+              $ref: '#/components/examples/rateLimited'
+    ModelTimeout:
+      description: 模型请求超时（含配置的重试后仍超时），`MODEL_TIMEOUT`，504。错误不缓存。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          examples:
+            modelTimeout:
+              $ref: '#/components/examples/modelTimeout'
+    ModelUnavailable:
+      description: 模型上游 5xx/429、连接失败或配置不可用，`MODEL_UNAVAILABLE`，502；不透传上游响应体。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          examples:
+            modelUnavailable:
+              $ref: '#/components/examples/modelUnavailable'
+    InternalError:
+      description: 未预期的服务端错误（`INTERNAL_ERROR`，500）；不含内部细节、用户原文或候选。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          examples:
+            internalError:
+              $ref: '#/components/examples/internalError'
+    NotFound:
+      description: 路径不存在（协议级兜底，`NOT_FOUND`，404）；JSON 错误信封。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          examples:
+            notFound:
+              $ref: '#/components/examples/notFound'
+    MethodNotAllowed:
+      description: 路径存在但方法不支持（协议级兜底，`METHOD_NOT_ALLOWED`，405）。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          examples:
+            methodNotAllowed:
+              $ref: '#/components/examples/methodNotAllowed'
+  schemas:
+    HealthResponse:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+          const: ok
+    SessionRequest:
+      type: object
+      additionalProperties: true
+      description: 请求体可完全省略。未知字段忽略。
+      properties:
+        clientId:
+          type: string
+          pattern: '^[A-Za-z0-9._-]{1,64}$'
+          description: 可选；省略或 null 时为 `android`。允许字母、数字、点、下划线、连字符，长度 1..64。
+          examples: [android]
+    SessionResponse:
+      type: object
+      additionalProperties: false
+      required: [token, expiresAt, expiresIn]
+      properties:
+        token:
+          type: string
+          description: '不透明 HMAC 令牌；放入 `Authorization: Bearer <token>`。不要记录或分享。'
+        expiresAt:
+          type: string
+          pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$'
+          description: 过期时刻在 `SESSION_TIMEZONE`（默认 Asia/Shanghai）下的本地日期时间；仅展示用，校验以令牌 `exp` 为准。
+          examples: ['2026-12-10T08:25:00']
+        expiresIn:
+          type: integer
+          format: int64
+          minimum: 1
+          description: 令牌有效秒数，默认 900（`SESSION_TTL_SECONDS` 可配）。
+          examples: [900]
+    ExtractRequest:
+      type: object
+      additionalProperties: true
+      description: 未知字段会被忽略；只有 `text` 会被发送给模型/provider。
+      required: [requestId, schemaVersion, text, timezone, capturedAt]
+      properties:
+        requestId:
+          type: string
+          minLength: 1
+          maxLength: 80
+          description: |
+            必填；不能为空白、不能含 ISO 控制字符，最长 80 字符。客户端生成的幂等键；
+            建议使用随机 UUID 或“草稿 ID+操作序号”，重试时保持不变。
+          examples: [demo-001]
+        schemaVersion:
+          type: integer
+          const: 1
+          description: 固定为 1；其他值返回 422 INVALID_REQUEST。
+        text:
+          type: string
+          minLength: 1
+          maxLength: 4000
+          description: |
+            必填；仅用户主动选择的文字（OCR 后可编辑/遮去敏感信息），1..4000 个 Unicode 码点（非空白）。
+            原样使用、不 trim；换行保留。图片、聊天记录全文、文件不在本接口范围内。
+          examples: ["器材室通知：明天 18:00 前归还相机。"]
+        timezone:
+          type: string
+          maxLength: 64
+          description: 必填；IANA 时区 ID，例如 `Asia/Shanghai`、`America/Los_Angeles`。不接受 `+08:00` 这类固定偏移。
+          examples: [Asia/Shanghai]
+        capturedAt:
+          type: string
+          pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?$'
+          description: |
+            必填；ISO local date-time（无时区、无偏移、用 T 分隔），年份 2000..2100，例如 `2026-12-10T08:10`。
+            表示用户导入/整理的时间，只作元数据；**不用于**解析“明天”等相对日期（旧截图防错）。
+          examples: ['2026-12-10T08:10']
+        sourceSentAt:
+          type: [string, 'null']
+          pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?$'
+          description: |
+            可空；截图/消息的发出时间（ISO local date-time，无时区；年份 2000..2100），是相对日期的唯一锚点。
+            缺失或 null 时，“明天/周五/下周一”等不得解析为确定日期：deadline 置 null，needsConfirmation 包含 sourceSentAt。
+            如果 UI 确实只能拿到“未知日期”，请直接传 null，不要用 capturedAt 冒充。
+          examples: ['2026-12-09T20:40', null]
+        sourceLabel:
+          type: [string, 'null']
+          maxLength: 100
+          description: 可空；来源群名/来源说明，仅作客户端展示（服务端不用于抽取，也不会发给模型）；首尾空白会被 trim。
+          examples: [器材室通知群, null]
+    ExtractResponse:
+      type: object
+      additionalProperties: false
+      required: [requestId, schemaVersion, candidates]
+      properties:
+        requestId:
+          type: string
+          description: 回显请求的 requestId。
+        schemaVersion:
+          type: integer
+          const: 1
+        candidates:
+          type: array
+          maxItems: 10
+          description: 按原文出现顺序排列；无任务时为空数组。每个候选是一个行动 + 一个对象。
+          items:
+            $ref: '#/components/schemas/Candidate'
+    Candidate:
+      type: object
+      additionalProperties: false
+      required:
+        - candidateId
+        - title
+        - owner
+        - deadline
+        - deadlineText
+        - deadlinePrecision
+        - windowStart
+        - windowEnd
+        - location
+        - materials
+        - evidence
+        - needsConfirmation
+        - action
+      properties:
+        candidateId:
+          type: string
+          pattern: '^item-[1-9][0-9]*$'
+          description: 服务端按本次响应顺序生成 `item-1`、`item-2`…；同一请求的幂等重放返回相同 ID。仅用于本次草稿内定位。
+          examples: [item-1]
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: 简短动作标题，例如“归还相机”“交纸质版”。经过规范化（例如“把纸质版交到 B203”→“交纸质版”），不一定逐字等于原文；原文证据见 `evidence.title`。
+        owner:
+          type: [string, 'null']
+          maxLength: 60
+          description: |
+            谁来做。规则抽取：直接对读者提出的普通要求默认 `"我"`；“各组长”→“组长”、组员/姓名/全员等保留标注；
+            模型输出可为 null（无依据）。后端只标注、不替用户选择；非“我”的 owner 不会被改写为“我”。
+          examples: [我, 组长]
+        deadline:
+          type: [string, 'null']
+          pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$'
+          description: |
+            ISO local date-time（请求 timezone，无时区，秒格式）或 null。年份 2000..2100。
+            `deadlinePrecision=DATE` 时固定为当天 `23:59:00`（当天末的规范占位，不是精确时刻）。
+            `deadlineText` 存在但相对日期缺 sourceSentAt 时为 null，并加入 needsConfirmation。
+          examples: ['2026-12-10T18:00:00', '2026-12-11T23:59:00', null]
+        deadlineText:
+          type: [string, 'null']
+          maxLength: 120
+          description: 截止表达的原文逐字摘录（例如“明天 18:00 前”“周五前”）；必须能在 text 中定位。无截止表达时为 null。
+          examples: [明天 18:00 前, 周五前, null]
+        deadlinePrecision:
+          type: string
+          enum: [NONE, DATE, DATE_TIME]
+          description: |
+            deadline 的精度：NONE = 无 deadline（包括有 deadlineText 但缺锚点而未解析）；
+            DATE = 仅日期（deadline 为当日 23:59:00 的占位，UI 只能显示日期，不得显示 23:59）；
+            DATE_TIME = 原文给出了明确钟点/“H点”（含无 AM/PM 的歧义 H 点，此时 needsConfirmation 含 deadline）。
+        windowStart:
+          type: [string, 'null']
+          pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$'
+          description: 办理/开放窗口开始（ISO local date-time）；与 windowEnd 成对，要么都为 null。windowEnd 必须严格晚于 windowStart。
+          examples: ['2026-12-10T16:00:00', null]
+        windowEnd:
+          type: [string, 'null']
+          pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$'
+          description: 办理/开放窗口结束（ISO local date-time）；与 windowStart 成对。窗口只有钟点无日期时优先用 deadline 日期，否则用 sourceSentAt 并加 needsConfirmation。
+          examples: ['2026-12-10T17:00:00', null]
+        location:
+          type: [string, 'null']
+          maxLength: 120
+          description: 地点原文（如 B203、图书馆、菜鸟驿站）；没有依据时为 null，绝不臆造。
+          examples: [B203, null]
+        materials:
+          type: array
+          uniqueItems: true
+          maxItems: 20
+          items:
+            type: string
+            minLength: 1
+            maxLength: 80
+          description: 需要携带/准备的材料（逐项，如“电池”“借用单”）；没有时为 []。取件码不会出现在这里。
+          examples: [[电池, 借用单], []]
+        evidence:
+          type: object
+          description: |
+            字段名 → 原文逐字摘录（必须是 text 的连续子串；只允许去掉首尾空白）。必含 title；
+            有 deadline/deadlineText 时含 deadline；有 window 时含 window；有 location 时含 location；
+            有 materials 时含 materials；owner 非“我”时含 owner。额外允许 pickupCode 等有原文依据的键。
+            摘录是原文，不必等于规范化后的字段值（例如 title=交纸质版 的 evidence.title=把纸质版交到 B203）。
+          minProperties: 1
+          propertyNames:
+            pattern: '^[A-Za-z][A-Za-z0-9_]{0,31}$'
+          required: [title]
+          additionalProperties:
+            type: string
+            minLength: 1
+            maxLength: 500
+          examples:
+            - title: 归还相机
+              deadline: 明天 18:00 前
+              window: 16:00–17:00
+              location: B203
+              materials: 带电池和借用单
+        needsConfirmation:
+          type: array
+          uniqueItems: true
+          maxItems: 20
+          items:
+            $ref: '#/components/schemas/ConfirmationField'
+          description: |
+            需要用户确认/补充的字段名列表。无依据或歧义时包含受影响字段；缺 sourceSentAt 时必含 sourceSentAt。
+            例如 ["sourceSentAt","deadline","window"]。空数组表示规则抽取对该候选有充分依据（仍建议 UI 展示可点回原文）。
+          examples: [[], [sourceSentAt, deadline, window]]
+        action:
+          type: string
+          enum: [create]
+          description: 固定为 create（update/cancel 为将来预留，当前模型输出中出现非 create 会被判为 INVALID_MODEL_OUTPUT）。
+    ConfirmationField:
+      type: string
+      enum:
+        - sourceSentAt
+        - sourceLabel
+        - title
+        - owner
+        - deadline
+        - deadlineText
+        - deadlinePrecision
+        - window
+        - windowStart
+        - windowEnd
+        - location
+        - materials
+        - action
+      description: 待确认字段名。status 中 rules 抽取常用 sourceSentAt、deadline、window；模型输出中其他字段名也可能出现。
+    ErrorDetail:
+      type: object
+      additionalProperties: false
+      required: [code, message, retryable]
+      properties:
+        code:
+          type: string
+          enum:
+            - INVALID_JSON
+            - INVALID_REQUEST
+            - TEXT_TOO_LONG
+            - UNAUTHORIZED
+            - REQUEST_ID_CONFLICT
+            - RATE_LIMITED
+            - MODEL_TIMEOUT
+            - MODEL_UNAVAILABLE
+            - INVALID_MODEL_OUTPUT
+            - NOT_FOUND
+            - METHOD_NOT_ALLOWED
+            - INTERNAL_ERROR
+          description: 稳定错误码；客户端应按 code 分支，不要依赖 message 文案。
+        message:
+          type: string
+          minLength: 1
+          description: 可展示的中文说明；不含用户原文、候选、上游响应体、密钥或令牌。
+        retryable:
+          type: boolean
+          description: |
+            true 表示临时性故障（限流、模型超时/不可用、内部错误），可稍后重试；false 表示不要原样重复提交。
+            错误不写入幂等缓存，因此重试同一 requestId/请求体不会得到 409。
+    ErrorResponse:
+      type: object
+      additionalProperties: false
+      required: [requestId, error]
+      properties:
+        requestId:
+          type: string
+          maxLength: 80
+          description: 回显请求的 requestId；无法解析/请求体过大时可能为空字符串（截断 JSON 会尽力提取）。
+        error:
+          $ref: '#/components/schemas/ErrorDetail'

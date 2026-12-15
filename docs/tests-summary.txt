@@ -1,0 +1,21 @@
+Automated test summary (JUnit XML at build time)
+Generated: 2026-12-15 Asia/Shanghai
+
+com.aidaily.app.domain.RelativeDatesTest: 8 tests, 0 failed/errors
+com.aidaily.app.domain.TaskFactoryTest: 6 tests, 0 failed/errors
+com.aidaily.core.scheduling.ApplySelectionTest: 25 tests, 0 failed/errors
+com.aidaily.core.scheduling.PlanTaskTest: 37 tests, 0 failed/errors
+com.aidaily.core.scheduling.ReplanTest: 12 tests, 0 failed/errors
+com.aidaily.server.ApiContractTest: 11 tests, 0 failed/errors
+com.aidaily.server.AuthAndErrorMappingTest: 10 tests, 0 failed/errors
+com.aidaily.server.ConfigAndRateLimiterTest: 6 tests, 0 failed/errors
+com.aidaily.server.IdempotencyAndRateLimitTest: 8 tests, 0 failed/errors
+com.aidaily.server.ModelOutputValidatorTest: 12 tests, 0 failed/errors
+com.aidaily.server.OpenAiExtractionProviderTest: 8 tests, 0 failed/errors
+com.aidaily.server.RulesExtractionProviderTest: 12 tests, 0 failed/errors
+com.aidaily.server.SessionTokensTest: 5 tests, 0 failed/errors
+
+TOTAL: 160 tests, 0 failed/errors
+
+Server smoke: 24/24 checks (server/scripts/smoke.ps1)
+See docs/verification.md for manual emulator checks and pending items.
